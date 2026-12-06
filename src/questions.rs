@@ -390,10 +390,20 @@ impl Lock {
                     }
                     std::thread::sleep(interval.min(timeout.saturating_sub(start.elapsed())));
                 }
-                Err(e) => return Err(e).context("確認事項のロックを作れません"),
+                Err(e) => {
+                    if !is_transient_lock_creation_error(&e) || start.elapsed() >= timeout {
+                        return Err(e).context("確認事項のロックを作れません");
+                    }
+                    std::thread::sleep(interval.min(timeout.saturating_sub(start.elapsed())));
+                }
             }
         }
     }
+}
+
+fn is_transient_lock_creation_error(error: &std::io::Error) -> bool {
+    // Windows では削除待ちや共有違反が、ロックの作成と削除の競合で一時的に発生する。
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5) | Some(32))
 }
 
 impl Drop for Lock {
@@ -847,6 +857,17 @@ mod tests {
             assert!(read(dir.path()).unwrap_err().to_string().contains("8 MiB"));
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn transient_lock_creation_errors_are_retried_only_on_windows() {
+        for code in [5, 32] {
+            assert_eq!(is_transient_lock_creation_error(&std::io::Error::from_raw_os_error(code)), cfg!(windows));
+        }
+        for code in [2, 3, 13, 80, 183, 303] {
+            assert!(!is_transient_lock_creation_error(&std::io::Error::from_raw_os_error(code)));
+        }
+        assert!(!is_transient_lock_creation_error(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
     }
 
     #[test]
